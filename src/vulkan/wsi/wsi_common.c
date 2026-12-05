@@ -2468,7 +2468,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                                        &swapchain->fences[image_index]);
          if (results[i] != VK_SUCCESS)
             continue;
-      } else {
+      } else if (!swapchain->is_headless ||
+                 getenv("WSI_FORCE_THROTTLE") != NULL) {
          MESA_TRACE_SCOPE("throttle");
          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
                                          1, &swapchain->fences[image_index],
