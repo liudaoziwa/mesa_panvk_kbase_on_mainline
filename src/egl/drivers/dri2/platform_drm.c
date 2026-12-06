@@ -603,7 +603,17 @@ get_fd_render_gpu_drm(struct gbm_dri_device *gbm_dri, int fd_display_gpu)
       return fd_display_gpu;
 
    /* Display-only device, so return a compatible render-only device. */
-   return dri_query_compatible_render_only_device_fd(fd_display_gpu);
+   int fd = dri_query_compatible_render_only_device_fd(fd_display_gpu);
+   if (fd >= 0)
+      return fd;
+
+   /* Some GPUs (e.g. KBase on mtk-drm) are not DRM devices at all and the
+    * only handle we have is the display node.  Let the driver decide whether
+    * it can work with it; zink only uses it for GBM buffer allocation.
+    */
+   _eglLog(_EGL_DEBUG,
+           "DRI2: no render-only device, using display fd %d", fd_display_gpu);
+   return fd_display_gpu;
 }
 
 EGLBoolean
