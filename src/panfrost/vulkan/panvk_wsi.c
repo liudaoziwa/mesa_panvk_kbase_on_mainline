@@ -297,6 +297,12 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
    physical_device->wsi_device.disable_unordered_submits =
       panvk_physical_device_uses_kbase(physical_device);
 
+   /* kbase dma-bufs are imported with system-level coherency, but CPU cache
+    * lines in the compositor can still be stale; invalidate them after the
+    * GPU is done with the image. */
+   physical_device->wsi_device.dmabuf_cpu_invalidate =
+      !sw_device && panvk_physical_device_uses_kbase(physical_device);
+
    /* DRM format modifiers are negotiated on dma-buf based platforms (Wayland,
     * display, headless).  The X11 raw-FD / no-idle-fence paths (Termux:X11,
     * Winlator) consume only linear buffers, and wsi_common_x11.c keeps them

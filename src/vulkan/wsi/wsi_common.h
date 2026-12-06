@@ -121,6 +121,11 @@ struct wsi_device {
     * fence to the presented dma-buf. */
    bool wait_present_before_queue;
 
+   /* Invalidate the CPU caches for the presented dma-buf after the GPU
+    * finished writing it.  Needed when the GPU is not CPU-coherent for
+    * imported dma-bufs (otherwise the compositor reads stale cache lines). */
+   bool dmabuf_cpu_invalidate;
+
    struct {
       /* Override the minimum number of images on the swapchain.
        * 0 = no override */
