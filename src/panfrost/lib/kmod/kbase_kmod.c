@@ -375,8 +375,14 @@ static int
 kbase_kmod_open_dma_heap(struct kbase_kmod_dev *dev)
 {
    const char *heap_path = getenv("PANVK_KBASE_DMA_HEAP");
-   if (!heap_path)
-      heap_path = "/dev/dma_heap/system";
+   if (!heap_path) {
+      /* mtk-drm can only import physically contiguous dma-bufs, so prefer
+       * the CMA heap for exportable/WSI buffers when it is available. */
+      if (access("/dev/dma_heap/default_cma_region", W_OK) == 0)
+         heap_path = "/dev/dma_heap/default_cma_region";
+      else
+         heap_path = "/dev/dma_heap/system";
+   }
    if (!heap_path[0] || !strcmp(heap_path, "0"))
       return -1;
    int fd = open(heap_path, O_RDONLY | O_CLOEXEC);
