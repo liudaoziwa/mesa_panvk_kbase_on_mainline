@@ -948,14 +948,15 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    bo->dmabuf_cpu = NULL;
 
    int handle_fd = fd;
-   /* Stage 1: import through UMM and request explicit cache maintenance at
-    * map/unmap time.  The pan_kmod_bo_import() primitive has no flags
-    * argument, so the kbase backend carries this flag itself.  UNCACHED_GPU
-    * stays out of the default path; it is a stage-3 experiment.
+   /* Import through UMM with system-level (outer shareable) coherency.  The
+    * GPU writes these buffers and the compositor reads them back through a
+    * different CPU mapping; inner-shareable (COHERENT_LOCAL) left stale DRAM
+    * lines visible.  The WSI still invalidates the CPU caches right before
+    * handing an image to the compositor (see wsi_common.c).
     */
    const uint64_t import_flags =
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-      BASE_MEM_COHERENT_LOCAL |
+      BASE_MEM_COHERENT_SYSTEM |
       BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP;
    union kbase_ioctl_mem_import req = {
       .in = {

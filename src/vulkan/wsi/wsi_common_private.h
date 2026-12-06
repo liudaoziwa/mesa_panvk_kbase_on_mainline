@@ -189,6 +189,7 @@ struct wsi_image {
    uint32_t row_pitches[4];
 #ifndef _WIN32
    int dma_buf_fd;
+   void *cpu_inval_map;
 #endif
    void *cpu_map;
 
