@@ -303,8 +303,15 @@ panvk_wsi_init(struct panvk_physical_device *physical_device)
    /* kbase dma-bufs are imported with system-level coherency, but CPU cache
     * lines in the compositor can still be stale; invalidate them after the
     * GPU is done with the image. */
+   /* The present-time CPU cache invalidate exists for CPU consumers (e.g.
+    * llvmpipe compositors).  A GPU consumer (zink/PanVK compositor) samples
+    * the dma-buf through the GPU and does not need it; skipping it saves a
+    * per-present dmabuf mmap + dc civac.  Keep the safe default and let the
+    * session opt out explicitly. */
+   const char *no_cpu_inval = getenv("PANVK_KBASE_WSI_NO_CPU_INVALIDATE");
    physical_device->wsi_device.dmabuf_cpu_invalidate =
-      !sw_device && panvk_physical_device_uses_kbase(physical_device);
+      !sw_device && panvk_physical_device_uses_kbase(physical_device) &&
+      !(no_cpu_inval && strcmp(no_cpu_inval, "0") != 0);
 
    /* DRM format modifiers are negotiated on dma-buf based platforms (Wayland,
     * display, headless).  The X11 raw-FD / no-idle-fence paths (Termux:X11,
