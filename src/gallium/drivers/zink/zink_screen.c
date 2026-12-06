@@ -4017,8 +4017,12 @@ zink_drm_create_screen(int fd, const struct pipe_screen_config *config, struct r
    int64_t dev_major, dev_minor;
    struct zink_screen *ret = NULL;
 
-   if (zink_render_rdev(fd, &dev_major, &dev_minor))
-      return NULL;
+   if (zink_render_rdev(fd, &dev_major, &dev_minor)) {
+      /* KBase has no DRM render node: the GPU is accessed through
+       * /dev/mali0, while fd is the display node.  Let choose_pdev() pick
+       * the Vulkan physical device instead of matching by render major/minor. */
+      dev_major = dev_minor = -1;
+   }
 
    ret = zink_internal_create_screen(config, dev_major, dev_minor, 0);
    if (!ret)
