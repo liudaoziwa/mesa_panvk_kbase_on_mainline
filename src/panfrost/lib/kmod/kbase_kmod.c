@@ -475,6 +475,9 @@ kbase_kmod_open_dma_heap_internal(bool *is_uncached_out, bool log_error)
       const char *path;
       bool uncached;
    } candidates[] = {
+      /* mtk-drm imports through drm_gem_dma, which only accepts physically
+       * contiguous buffers; the CMA heap is the only one that qualifies. */
+      { "/dev/dma_heap/default_cma_region", false },
       { "/dev/dma_heap/system", false },
       { "/dev/dma_heap/mtk_mm", false },
       { "/dev/dma_heap/system-uncached", true },
