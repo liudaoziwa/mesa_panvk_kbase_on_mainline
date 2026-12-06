@@ -375,8 +375,14 @@ static int
 kbase_kmod_open_dma_heap(struct kbase_kmod_dev *dev)
 {
    const char *heap_path = getenv("PANVK_KBASE_DMA_HEAP");
-   if (!heap_path)
-      heap_path = "/dev/dma_heap/system";
+   if (!heap_path) {
+      /* mtk-drm can only import physically contiguous dma-bufs, so prefer
+       * the CMA heap for exportable/WSI buffers when it is available. */
+      if (access("/dev/dma_heap/default_cma_region", W_OK) == 0)
+         heap_path = "/dev/dma_heap/default_cma_region";
+      else
+         heap_path = "/dev/dma_heap/system";
+   }
    if (!heap_path[0] || !strcmp(heap_path, "0"))
       return -1;
    int fd = open(heap_path, O_RDONLY | O_CLOEXEC);
@@ -592,6 +598,11 @@ kbase_kmod_bo_free(struct pan_kmod_bo *base)
        !(base->flags & (PAN_KMOD_BO_FLAG_IO_COHERENT | PAN_KMOD_BO_FLAG_NO_MMAP)) &&
        base->size) {
       void *sync_ptr = bo->dmabuf_cpu ? bo->dmabuf_cpu : bo->cpu_ptr;
+      /* An imported dma-buf's cpu_ptr is the PROT_NONE cookie mapping used to
+       * place the region in GPU VA space; without the exporter mapping there
+       * are no dirty lines of ours to clean. */
+      if ((base->flags & PAN_KMOD_BO_FLAG_IMPORTED) && !bo->dmabuf_cpu)
+         sync_ptr = NULL;
       if (sync_ptr) {
          if (pan_kmod_can_sync_bo_map_from_userland(base->dev)) {
             util_pre_flush_fence();
@@ -643,14 +654,15 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    bo->dmabuf_cpu = NULL;
 
    int handle_fd = fd;
-   /* Stage 1: import through UMM and request explicit cache maintenance at
-    * map/unmap time.  The pan_kmod_bo_import() primitive has no flags
-    * argument, so the kbase backend carries this flag itself.  UNCACHED_GPU
-    * stays out of the default path; it is a stage-3 experiment.
+   /* Import through UMM with system-level (outer shareable) coherency.  The
+    * GPU writes these buffers and the compositor reads them back through a
+    * different CPU mapping; inner-shareable (COHERENT_LOCAL) left stale DRAM
+    * lines visible.  The WSI still invalidates the CPU caches right before
+    * handing an image to the compositor (see wsi_common.c).
     */
    const uint64_t import_flags =
       BASE_MEM_PROT_GPU_RD | BASE_MEM_PROT_GPU_WR |
-      BASE_MEM_COHERENT_LOCAL |
+      BASE_MEM_COHERENT_SYSTEM |
       BASE_MEM_IMPORT_SYNC_ON_MAP_UNMAP;
    union kbase_ioctl_mem_import req = {
       .in = {
@@ -725,27 +737,21 @@ kbase_kmod_bo_import(struct pan_kmod_dev *base, int fd)
    }
 
    bo->dmabuf_fd = fcntl(fd, F_DUPFD_CLOEXEC, 3);
-   if (bo->dmabuf_fd >= 0) {
-      /* Keep a CPU mapping of the exporter's buffer.  External O_RDONLY
-       * imports fail here and simply keep NO_MMAP; dma-heap BOs have an
-       * O_RDWR fd and succeed. */
-      void *cpu = mmap(NULL, size, PROT_READ | PROT_WRITE, MAP_SHARED,
-                       bo->dmabuf_fd, 0);
-      if (cpu != MAP_FAILED)
-         bo->dmabuf_cpu = cpu;
-   }
    bo->memory_flags = req.out.flags;
    pan_kmod_bo_init(&bo->base, base, NULL, size,
                     PAN_KMOD_BO_FLAG_IMPORTED | PAN_KMOD_BO_FLAG_NO_MMAP,
                     previous + 1);
    if (!(req.out.flags & BASE_MEM_COHERENT_SYSTEM))
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_IO_COHERENT;
-   if (bo->dmabuf_cpu) {
+   /* Decide whether CPU access is possible without actually mapping the
+    * buffer: an O_RDONLY import can never be mapped.  The mapping itself is
+    * created lazily by kbase_kmod_bo_map_dmabuf(), because a compositor that
+    * only samples an imported dma-buf through the GPU never needs it and the
+    * eager mapping made every import walk 14 MB of D-cache on free (mutter
+    * re-imports a client buffer once per frame for direct scanout). */
+   if (bo->dmabuf_fd >= 0 &&
+       (fcntl(bo->dmabuf_fd, F_GETFL) & O_ACCMODE) == O_RDWR) {
       bo->base.flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
-      /* Linux dma-heap (e.g. /dev/dma_heap/system) CPU mappings are Write-Back
-       * cached on ARM64; marking WB_MMAP ensures GetMemoryFdPropertiesKHR does
-       * not falsely advertise HOST_COHERENT and ensures explicit flush/inval
-       * performs CPU D-cache maintenance. */
       bo->base.flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
    }
    return &bo->base;
@@ -781,11 +787,37 @@ kbase_kmod_bo_export(struct pan_kmod_bo *base)
    return fcntl(bo->dmabuf_fd, F_DUPFD_CLOEXEC, 3);
 }
 
+/* Map the exporter's dma-buf for CPU access on first use.  O_RDONLY imports
+ * cannot be mapped and simply stay NO_MMAP. */
+static void *
+kbase_kmod_bo_map_dmabuf(struct kbase_kmod_bo *bo)
+{
+   if (bo->dmabuf_cpu || bo->dmabuf_fd < 0)
+      return bo->dmabuf_cpu;
+
+   void *cpu = mmap(NULL, bo->base.size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                    bo->dmabuf_fd, 0);
+   if (cpu == MAP_FAILED)
+      return NULL;
+
+   bo->dmabuf_cpu = cpu;
+   bo->base.flags &= ~PAN_KMOD_BO_FLAG_NO_MMAP;
+   /* Linux dma-heap (e.g. /dev/dma_heap/system) CPU mappings are Write-Back
+    * cached on ARM64; marking WB_MMAP ensures GetMemoryFdPropertiesKHR does
+    * not falsely advertise HOST_COHERENT and ensures explicit flush/inval
+    * performs CPU D-cache maintenance. */
+   bo->base.flags |= PAN_KMOD_BO_FLAG_WB_MMAP;
+   return cpu;
+}
+
 static void *
 kbase_kmod_bo_mmap(struct pan_kmod_bo *base, int prot, int flags,
                     void *host_addr)
 {
    struct kbase_kmod_bo *bo = container_of(base, struct kbase_kmod_bo, base);
+   if (bo->dmabuf_fd >= 0 && !bo->dmabuf_cpu &&
+       !kbase_kmod_bo_map_dmabuf(bo))
+      return MAP_FAILED;
    if (bo->dmabuf_cpu) {
       if ((host_addr && host_addr != bo->dmabuf_cpu) || flags != MAP_SHARED ||
           prot != (PROT_READ | PROT_WRITE)) {
@@ -942,7 +974,9 @@ kbase_kmod_bo_sync(struct pan_kmod_bo *bo, uint64_t offset, uint64_t size,
       errno = EINVAL;
       return -1;
    }
-   void *cpu_ptr = kbo->dmabuf_cpu ? kbo->dmabuf_cpu : kbo->cpu_ptr;
+   void *cpu_ptr = kbo->cpu_ptr;
+   if (kbo->dmabuf_fd >= 0)
+      cpu_ptr = kbase_kmod_bo_map_dmabuf(kbo);
    if (!cpu_ptr) {
       errno = EINVAL;
       return -1;

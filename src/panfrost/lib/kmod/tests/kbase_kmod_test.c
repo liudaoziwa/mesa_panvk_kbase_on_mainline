@@ -29,6 +29,7 @@ int __wrap_munmap(void *addr, size_t length);
 int __wrap_close(int fd);
 int __wrap_open(const char *path, int flags, ...);
 int __wrap_open64(const char *path, int flags, ...);
+int __wrap_access(const char *path, int mode);
 drmVersionPtr __wrap_drmGetVersion(int fd);
 
 _Static_assert(sizeof(struct kbase_ioctl_mem_jit_init) == 24, "JIT init ABI");
@@ -133,6 +134,8 @@ static unsigned allocator_calls;
 static unsigned allocator_fail_at;
 static unsigned open_calls;
 static bool fail_open;
+static bool cma_available;
+static bool opened_cma;
 static int close_fds[4];
 
 static void
@@ -225,6 +228,7 @@ reset_fake(void)
    next_cookie = BASE_MEM_COOKIE_BASE;
    allocator_calls = allocator_fail_at = 0;
    open_calls = 0; fail_open = false; memset(close_fds, 0, sizeof(close_fds));
+   cma_available = opened_cma = false;
    make_props(true, 40);
 }
 
@@ -500,12 +504,24 @@ __wrap_munmap(void *addr, size_t length)
 }
 
 int
+__wrap_access(const char *path, int mode)
+{
+   if (!strcmp(path, "/dev/dma_heap/default_cma_region") && mode == W_OK &&
+       cma_available)
+      return 0;
+   errno = ENOENT;
+   return -1;
+}
+
+int
 __wrap_open(const char *path, int flags, ...)
 {
-   if (!strcmp(path, "/dev/dma_heap/system")) {
+   if (!strcmp(path, "/dev/dma_heap/system") ||
+       !strcmp(path, "/dev/dma_heap/default_cma_region")) {
       /* Lazy dma-heap open for exportable (vm == NULL) allocations. */
       check(flags == (O_RDONLY | O_CLOEXEC));
       open_calls++;
+      opened_cma = !strcmp(path, "/dev/dma_heap/default_cma_region");
       return 124;
    }
    check(strcmp(path, "/proc/self/fd/123") == 0);
@@ -757,11 +773,11 @@ test_alloc_map_vm(void)
    check(bo && bo->size == PAGE_SIZE * 2);
    /* vm == NULL is the exportable path: it goes through dma-heap import
     * (MEM_IMPORT) instead of MEM_ALLOC_EX. */
-   /* tracking page + imported region + dma-buf CPU map */
-   check(mem_import_calls == 1 && mmap_calls == 3);
+   check(mem_import_calls == 1 && mmap_calls == 2);
    check(mem_alloc_calls == 0);
    void *cached = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
    check(cached != MAP_FAILED);
+   check(mmap_calls == 3);
    check((uintptr_t)cached != kbase_kmod_bo_gpu_va(bo));
    check(cached == pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, cached));
    check(pan_kmod_bo_mmap(bo, PROT_READ, MAP_SHARED, NULL) == MAP_FAILED && errno == ENOTSUP);
@@ -825,6 +841,42 @@ test_alloc_map_vm(void)
    check(mem_free_calls == 0 && munmap_calls == 4);
    kbase_kmod_ops.dev_destroy(dev);
    check(munmap_calls == 5 && unexpected_calls == 0);
+}
+
+static void
+test_lazy_dmabuf(void)
+{
+   reset_fake();
+   cma_available = true;
+   struct pan_kmod_dev *dev = create_device(0);
+   check(dev != NULL);
+   struct pan_kmod_bo *bo = pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, 0);
+   check(bo != NULL && opened_cma && mmap_calls == 2);
+   pan_kmod_bo_put(bo);
+   check(munmap_calls == 1 && mem_sync_calls == 0);
+   pan_kmod_dev_destroy(dev);
+   check(munmap_calls == 2 && unexpected_calls == 0);
+
+   reset_fake();
+   dev = create_device(0);
+   check(dev != NULL);
+   bo = pan_kmod_bo_alloc(dev, NULL, PAGE_SIZE, 0);
+   check(bo != NULL && !opened_cma && mmap_calls == 2);
+   fail_bo_mmap = true;
+   check(pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL) ==
+         MAP_FAILED && errno == ENOMEM);
+   check(munmap_calls == 0);
+   fail_bo_mmap = false;
+   void *mapped = pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL);
+   check(mapped != MAP_FAILED && mapped != NULL);
+   check(mapped != (void *)(uintptr_t)kbase_kmod_bo_gpu_va(bo));
+   check(mmap_calls == 4);
+   check(mapped == pan_kmod_bo_mmap(bo, PROT_READ | PROT_WRITE, MAP_SHARED, NULL));
+   check(mmap_calls == 4);
+   pan_kmod_bo_put(bo);
+   check(munmap_calls == 2);
+   pan_kmod_dev_destroy(dev);
+   check(munmap_calls == 3 && unexpected_calls == 0);
 }
 
 static void
@@ -1250,6 +1302,7 @@ main(int argc, char **argv)
       test_create_destroy();
       test_reopen();
       test_alloc_map_vm();
+      test_lazy_dmabuf();
       test_executable_alloc();
       test_jit_heap();
       test_alias();

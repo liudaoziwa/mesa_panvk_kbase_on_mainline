@@ -24,6 +24,7 @@
 #include "wsi_common_private.h"
 #include "wsi_common_entrypoints.h"
 #include "util/u_debug.h"
+#include "util/cache_ops.h"
 #include "util/macros.h"
 #include "util/os_file.h"
 #include "util/os_time.h"
@@ -47,6 +48,7 @@
 
 #ifndef _WIN32
 #include <unistd.h>
+#include <sys/mman.h>
 #endif
 
 uint64_t WSI_DEBUG;
@@ -1028,6 +1030,8 @@ wsi_destroy_image(const struct wsi_swapchain *chain,
 #ifndef _WIN32
    if (image->dma_buf_fd >= 0)
       close(image->dma_buf_fd);
+   if (image->cpu_inval_map != NULL && image->cpu_inval_map != MAP_FAILED)
+      munmap(image->cpu_inval_map, image->sizes[0]);
 #endif
 
    if (image->explicit_sync[WSI_ES_ACQUIRE].semaphore) {
@@ -2468,7 +2472,8 @@ wsi_common_queue_present(const struct wsi_device *wsi,
                                        &swapchain->fences[image_index]);
          if (results[i] != VK_SUCCESS)
             continue;
-      } else {
+      } else if (!swapchain->is_headless ||
+                 getenv("WSI_FORCE_THROTTLE") != NULL) {
          MESA_TRACE_SCOPE("throttle");
          results[i] = wsi->WaitForFences(vk_device_to_handle(dev),
                                          1, &swapchain->fences[image_index],
@@ -2909,6 +2914,19 @@ wsi_common_queue_present(const struct wsi_device *wsi,
           if (results[i] != VK_SUCCESS)
              continue;
        }
+
+      if (wsi->dmabuf_cpu_invalidate && !swapchain->is_headless &&
+          image->dma_buf_fd >= 0 && image->sizes[0] > 0) {
+         /* The GPU writes this buffer and the compositor reads it through a
+          * different CPU mapping.  Some platforms do not keep those caches
+          * coherent, so drop any cached lines before the buffer is queued. */
+         if (image->cpu_inval_map == NULL)
+            image->cpu_inval_map = mmap(NULL, image->sizes[0], PROT_READ,
+                                        MAP_SHARED, image->dma_buf_fd, 0);
+         if (image->cpu_inval_map != NULL && image->cpu_inval_map != MAP_FAILED)
+            util_flush_inval_range_no_fence(image->cpu_inval_map,
+                                            image->sizes[0]);
+      }
 
       const VkPresentRegionKHR *region = NULL;
       if (regions && regions->pRegions)

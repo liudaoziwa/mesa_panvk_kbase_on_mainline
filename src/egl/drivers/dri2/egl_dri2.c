@@ -866,8 +866,15 @@ dri2_setup_device(_EGLDisplay *disp, EGLBoolean software)
    } else {
       render_fd = dri_query_compatible_render_only_device_fd(
          dri2_dpy->fd_render_gpu);
-      if (render_fd < 0)
-         return EGL_FALSE;
+      if (render_fd < 0) {
+         /* KBase-style GPU: no DRM render node exists, and the display node
+          * is the only device we can create an _EGLDevice for.
+          */
+         _eglLog(_EGL_DEBUG,
+                 "DRI2: no render-only device, using display fd %d",
+                 dri2_dpy->fd_render_gpu);
+         render_fd = dri2_dpy->fd_render_gpu;
+      }
    }
 
    dev = _eglFindDevice(render_fd, software);

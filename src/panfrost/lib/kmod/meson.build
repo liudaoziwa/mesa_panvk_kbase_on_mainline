@@ -52,6 +52,7 @@ if with_tests and panfrost_kmds.contains('kbase') and host_machine.system() == '
     link_args: [
       '-Wl,--wrap=ioctl',
       '-Wl,--wrap=open', '-Wl,--wrap=open64',
+      '-Wl,--wrap=access',
       '-Wl,--wrap=mmap',
       '-Wl,--wrap=mmap64',
       '-Wl,--wrap=munmap',

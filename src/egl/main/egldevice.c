@@ -125,7 +125,8 @@ _eglAddDRMDevice(drmDevicePtr device)
 {
    _EGLDevice *dev;
 
-   assert(device->available_nodes & ((1 << DRM_NODE_RENDER)));
+   assert(device->available_nodes &
+          ((1 << DRM_NODE_RENDER) | (1 << DRM_NODE_PRIMARY)));
 
    /* TODO: uncomment this assert, which is a sanity check.
     *
@@ -156,19 +157,21 @@ _eglAddDRMDevice(drmDevicePtr device)
 
    dev = dev->Next;
 
+   bool has_render_node = device->available_nodes & (1 << DRM_NODE_RENDER);
+
    /* Need to have render node for query to work. */
-   bool supports_info_query =
-      device->available_nodes & (1 << DRM_NODE_RENDER) &&
-      _eglDriver.QueryDeviceInfo;
+   bool supports_info_query = has_render_node && _eglDriver.QueryDeviceInfo;
 
    if (supports_info_query)
       dev->extensions =
          "EGL_EXT_device_drm EGL_EXT_device_drm_render_node "
          "EGL_EXT_device_query_name EGL_EXT_device_persistent_id EGL_EXT_device_type";
-   else
+   else if (has_render_node)
       dev->extensions = "EGL_EXT_device_drm EGL_EXT_device_drm_render_node";
+   else
+      dev->extensions = "EGL_EXT_device_drm";
    dev->EXT_device_drm = EGL_TRUE;
-   dev->EXT_device_drm_render_node = EGL_TRUE;
+   dev->EXT_device_drm_render_node = has_render_node;
    if (supports_info_query) {
       dev->EXT_device_query_name = EGL_TRUE;
       dev->EXT_device_persistent_id = EGL_TRUE;
@@ -463,7 +466,11 @@ _eglDeviceRefreshList(void)
 
    num_devs = drmGetDevices2(0, devices, ARRAY_SIZE(devices));
    for (int i = 0; i < num_devs; i++) {
-      if (!(devices[i]->available_nodes & (1 << DRM_NODE_RENDER))) {
+      /* KBase-style setups have no render node: the GPU is not a DRM
+       * device.  Keep primary-only devices so EGL can still find them.
+       */
+      if (!(devices[i]->available_nodes &
+            ((1 << DRM_NODE_RENDER) | (1 << DRM_NODE_PRIMARY)))) {
          drmFreeDevice(&devices[i]);
          continue;
       }
