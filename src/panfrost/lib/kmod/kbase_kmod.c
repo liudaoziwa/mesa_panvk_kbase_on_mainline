@@ -31,6 +31,10 @@
 #define KBASE_MAX_PROPS_SIZE (1024 * 1024)
 #define KBASE_VA_RESERVE 0x2000000ull
 
+/* Non-contiguous fallback heap: used only when the primary (CMA) heap cannot
+ * satisfy an allocation. */
+#define KBASE_FALLBACK_DMA_HEAP "/dev/dma_heap/system"
+
 #define KBASE_BO_CACHE_MIN_BUCKET 12 /* 4 KiB */
 #define KBASE_BO_CACHE_MAX_BUCKET 25 /* 32 MiB */
 #define KBASE_BO_CACHE_BUCKETS                                                 \
@@ -61,6 +65,13 @@ struct kbase_kmod_dev {
    uint8_t gpu_mem_group;
    bool dma_heap_uncached;
    int dma_heap_fd;
+   /* Fallback heap (open lazily).  The default heap is the CMA region because
+    * that is the only thing mtk-drm can scan out from (physically contiguous),
+    * but CMA is a small fixed pool: when it runs dry we would rather allocate
+    * from a non-contiguous heap and lose direct scanout than fail the
+    * application outright. */
+   int dma_heap_fallback_fd;
+   unsigned dma_heap_fallback_count;
    struct kbase_kmod_bo_cache bo_cache;
 };
 
@@ -336,6 +347,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       return NULL;
    }
    dev->dma_heap_fd = -1;
+   dev->dma_heap_fallback_fd = -1;
    struct util_sync_provider *sync = kbase_sync_provider_create();
    if (!sync) {
       int error = errno;
@@ -523,6 +535,9 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
    simple_mtx_destroy(&dev->bo_cache.lock);
    if (dev->dma_heap_fd >= 0)
       close(dev->dma_heap_fd);
+   if (dev->dma_heap_fallback_fd >= 0 &&
+       dev->dma_heap_fallback_fd != dev->dma_heap_fd)
+      close(dev->dma_heap_fallback_fd);
    munmap(dev->tracking_page, KBASE_PAGE_SIZE);
    pan_kmod_dev_cleanup(base);
    simple_mtx_destroy(&dev->jit_lock);
@@ -594,16 +609,41 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
       .fd_flags = O_RDWR | O_CLOEXEC,
    };
 
+   bool uncached = dev->dma_heap_uncached;
+
    if (ioctl(dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
-      fprintf(stderr, "kbase: DMA_HEAP_IOCTL_ALLOC(%llu) failed: %s\n",
-              (unsigned long long)size, strerror(errno));
-      return NULL;
+      /* Primary heap failed (typically: the CMA pool is exhausted).  Fall back
+       * to a non-contiguous heap so the client keeps running; the buffer just
+       * cannot be handed to KMS for direct scanout and gets composited. */
+      int primary_errno = errno;
+
+      if (dev->dma_heap_fallback_fd < 0)
+         dev->dma_heap_fallback_fd =
+            open(KBASE_FALLBACK_DMA_HEAP, O_RDONLY | O_CLOEXEC);
+
+      if (dev->dma_heap_fallback_fd < 0 ||
+          ioctl(dev->dma_heap_fallback_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
+         fprintf(stderr, "kbase: DMA_HEAP_IOCTL_ALLOC(%llu) failed: %s\n",
+                 (unsigned long long)size, strerror(primary_errno));
+         return NULL;
+      }
+
+      if (dev->dma_heap_fallback_count++ < 8) {
+         fprintf(stderr,
+                 "kbase: primary dma-heap alloc of %llu bytes failed (%s), "
+                 "falling back to %s -- this buffer cannot be scanned out "
+                 "directly (will be composited)\n",
+                 (unsigned long long)size, strerror(primary_errno),
+                 KBASE_FALLBACK_DMA_HEAP);
+      }
+      /* The fallback heap is CPU-cached; ignore the primary's cached flag. */
+      uncached = false;
    }
 
    struct pan_kmod_bo *bo = kbase_kmod_bo_import(base, alloc.fd);
    close(alloc.fd);
    if (bo) {
-      if (dev->dma_heap_uncached)
+      if (uncached)
          bo->flags &= ~PAN_KMOD_BO_FLAG_WB_MMAP;
       else
          bo->flags |= flags & PAN_KMOD_BO_FLAG_WB_MMAP;
