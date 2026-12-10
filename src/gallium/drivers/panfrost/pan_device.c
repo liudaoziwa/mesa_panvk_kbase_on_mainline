@@ -11,6 +11,9 @@
 #include "util/u_math.h"
 #include "util/u_thread.h"
 #include "pan_bo.h"
+#include <fcntl.h>
+#include <unistd.h>
+
 #include "pan_device.h"
 #include "pan_encoder.h"
 #include "pan_samples.h"
@@ -41,11 +44,53 @@ panfrost_open_device(void *memctx, int fd, struct panfrost_device *dev)
 {
    dev->memctx = memctx;
 
+#ifdef HAVE_PAN_KMOD_KBASE
+   /* Mesa's kbase port reaches the GPU through a char device (/dev/mali0), not
+    * through the DRM node that EGL/gbm opened.  Callers (gbm_dri, EGL) hand us
+    * the *display* fd, which pan_kmod cannot probe as a GPU, so the whole
+    * driver used to fail and the stack silently fell back to the swrast
+    * (drisw/kms_swrast) screen -- which presents by reading the whole
+    * framebuffer back through the CPU on every frame.
+    *
+    * When the kbase device node is configured, open it for the GPU and keep the
+    * caller's fd (the KMS node) for buffer import/export. */
+   int gpu_fd = fd;
+   {
+      const char *kbase_dev = getenv("PANFROST_KBASE_DEVICE");
+      if (!kbase_dev || !*kbase_dev)
+         kbase_dev = getenv("PANVK_KBASE_DEVICE");
+      if (kbase_dev && *kbase_dev) {
+         int kfd = open(kbase_dev, O_RDWR | O_CLOEXEC);
+         if (kfd < 0) {
+            close(fd);
+            return -1;
+         }
+         gpu_fd = kfd;
+      }
+   }
+
+   dev->kmod.dev =
+      pan_kmod_dev_create(gpu_fd, PAN_KMOD_DEV_FLAG_OWNS_FD, NULL);
+   if (!dev->kmod.dev) {
+      if (gpu_fd != fd)
+         close(gpu_fd);
+      close(fd);
+      return -1;
+   }
+   if (gpu_fd != fd) {
+      /* Keep the display node around: it is the fd KMS buffer handles belong
+       * to (see gbm's prime-handle translation in 0009). */
+      dev->drm_fd = fd;
+   } else {
+      dev->drm_fd = -1;
+   }
+#else
    dev->kmod.dev = pan_kmod_dev_create(fd, PAN_KMOD_DEV_FLAG_OWNS_FD, NULL);
    if (!dev->kmod.dev) {
       close(fd);
       return -1;
    }
+#endif
 
    dev->arch = pan_arch(dev->kmod.dev->props.gpu_id);
    dev->core_count = pan_query_core_count(&dev->kmod.dev->props);

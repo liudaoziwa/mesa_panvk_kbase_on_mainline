@@ -68,6 +68,10 @@ struct panvk_kbase_dvfs_state;
 #endif
 
 struct panfrost_device {
+   /* Display (KMS) fd when it differs from the GPU node fd (kbase port);
+    * -1 when the GPU is reached through the same DRM node. */
+   int drm_fd;
+
    /* For ralloc */
    void *memctx;
 
