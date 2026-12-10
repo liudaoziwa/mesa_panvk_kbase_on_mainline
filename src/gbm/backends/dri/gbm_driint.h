@@ -104,6 +104,13 @@ struct gbm_dri_bo {
    /* Used for cursors and the swrast front BO */
    uint32_t handle, size;
    void *map;
+
+   /* GEM handle for this BO on gbm's own DRM fd (the KMS node the compositor
+    * will use), created on demand by prime-importing the dma-buf.  Needed when
+    * the GL driver allocates its buffers on a *different* device node than the
+    * KMS node (Mesa's kbase port: /dev/mali0), because GEM handles are per-fd
+    * and the driver's handle is meaningless on the compositor's fd. */
+   uint32_t kms_handle;
 };
 
 struct gbm_dri_surface {

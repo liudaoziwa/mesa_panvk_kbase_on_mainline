@@ -471,6 +471,74 @@ gbm_dri_bo_get_planes(struct gbm_bo *_bo)
    return get_number_planes(dri, bo->image);
 }
 
+/* Whether gbm_bo_get_handle() should return a prime-imported handle on gbm's
+ * own DRM fd instead of whatever the GL driver reports.  Needed when the driver
+ * allocates on a different device node than the KMS node (Mali kbase:
+ * /dev/mali0), because GEM handles are per-file-description.  Default: on when
+ * the kbase port is active (PANVK_KBASE_DEVICE set), off otherwise.
+ * GBM_PRIME_HANDLE=1/0 forces it either way. */
+static bool
+gbm_dri_prime_handles_enabled(void)
+{
+   static int cached = -1;
+
+   if (cached < 0) {
+      const char *env = getenv("GBM_PRIME_HANDLE");
+
+      if (env && env[0] && strcmp(env, "0") != 0)
+         cached = 1;
+      else if (env && env[0])
+         cached = 0;
+      else {
+         const char *kbase_dev = getenv("PANVK_KBASE_DEVICE");
+         cached = kbase_dev && kbase_dev[0] ? 1 : 0;
+      }
+   }
+
+   return cached == 1;
+}
+
+/* Prime-import this BO's dma-buf into gbm's own DRM fd and remember the handle.
+ * Returns false if the import is not possible (caller then falls back to the
+ * driver's own handle). */
+static bool
+gbm_dri_bo_prime_import_handle(struct gbm_dri_device *dri,
+                              struct gbm_dri_bo *bo)
+{
+   int dmabuf_fd = -1;
+   uint32_t handle = 0;
+
+   if (bo->kms_handle != 0)
+      return true;
+
+   if (!bo->image)
+      return false;
+
+   if (dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_FD, &dmabuf_fd) &&
+       dmabuf_fd >= 0) {
+      if (drmPrimeFDToHandle(dri->base.v0.fd, dmabuf_fd, &handle) == 0)
+         bo->kms_handle = handle;
+      close(dmabuf_fd);
+   }
+
+   return bo->kms_handle != 0;
+}
+
+/* Fill in the cached v0.handle that gbm_bo_get_handle() returns.  In prime mode
+ * the handle has to belong to gbm's DRM fd (see gbm_dri_prime_handles_enabled). */
+static void
+gbm_dri_bo_set_handle(struct gbm_dri_device *dri, struct gbm_dri_bo *bo)
+{
+   if (gbm_dri_prime_handles_enabled() &&
+       gbm_dri_bo_prime_import_handle(dri, bo)) {
+      bo->base.v0.handle.u32 = bo->kms_handle;
+      return;
+   }
+
+   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
+                    &bo->base.v0.handle.s32);
+}
+
 static union gbm_bo_handle
 gbm_dri_bo_get_handle_for_plane(struct gbm_bo *_bo, int plane)
 {
@@ -488,6 +556,18 @@ gbm_dri_bo_get_handle_for_plane(struct gbm_bo *_bo, int plane)
    if (!bo->image) {
       assert(plane == 0);
       ret.s32 = bo->handle;
+      return ret;
+   }
+
+   /* KMS handle: the compositor resolves it on *its* DRM fd (the node it opened
+    * for /dev/dri/cardN), so the handle must come from that fd.  Drivers that
+    * allocate on a separate node (Mesa's kbase port uses /dev/mali0) return a
+    * handle that only exists in their own file description, and
+    * drmModeAddFB2*() then fails with -ENOENT.  In that setup prime-import the
+    * dma-buf into gbm's DRM fd instead and hand out that handle. */
+   if (plane == 0 && gbm_dri_prime_handles_enabled() &&
+       gbm_dri_bo_prime_import_handle(dri, bo)) {
+      ret.u32 = bo->kms_handle;
       return ret;
    }
 
@@ -641,6 +721,12 @@ gbm_dri_bo_destroy(struct gbm_bo *_bo)
    struct gbm_dri_device *dri = gbm_dri_device(_bo->gbm);
    struct gbm_dri_bo *bo = gbm_dri_bo(_bo);
    struct drm_mode_destroy_dumb arg;
+
+   if (bo->kms_handle != 0) {
+      struct drm_gem_close close_arg = { .handle = bo->kms_handle };
+      drmIoctl(dri->base.v0.fd, DRM_IOCTL_GEM_CLOSE, &close_arg);
+      bo->kms_handle = 0;
+   }
 
    if (bo->image != NULL) {
       dri2_destroy_image(bo->image);
@@ -808,8 +894,7 @@ gbm_dri_bo_import(struct gbm_device *gbm,
                           (int*)&bo->base.v0.height);
    dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
                           (int*)&bo->base.v0.stride);
-   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
-                          &bo->base.v0.handle.s32);
+   gbm_dri_bo_set_handle(dri, bo);
 
    return &bo->base;
 }
@@ -1012,8 +1097,7 @@ gbm_dri_bo_create(struct gbm_device *gbm,
    free(mods_filtered);
    mods_filtered = NULL;
 
-   dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_HANDLE,
-                          &bo->base.v0.handle.s32);
+   gbm_dri_bo_set_handle(dri, bo);
    dri2_query_image(bo->image, __DRI_IMAGE_ATTRIB_STRIDE,
                           (int *) &bo->base.v0.stride);
 
