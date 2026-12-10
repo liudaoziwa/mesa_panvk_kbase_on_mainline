@@ -61,6 +61,16 @@ struct kbase_kmod_dev {
    uint8_t gpu_mem_group;
    bool dma_heap_uncached;
    int dma_heap_fd;
+   /* Non-contiguous fallback heap.  The primary heap is usually the CMA
+    * region (mtk-drm only imports physically contiguous buffers, so scanout
+    * needs it), but CMA is a small, shared, fragmentation-prone pool: with a
+    * couple of GTK4 clients alive a 14 MB swapchain image no longer gets a
+    * contiguous run and vkCreateSwapchainKHR() fails with
+    * VK_ERROR_OUT_OF_DEVICE_MEMORY, which makes the client abort on resize.
+    * Falling back to /dev/dma_heap/system keeps those clients alive; they
+    * simply lose direct-scanout eligibility (they composite, as before). */
+   int dma_heap_fallback_fd;
+   unsigned dma_heap_fallback_count;
    struct kbase_kmod_bo_cache bo_cache;
 };
 
@@ -336,6 +346,7 @@ kbase_kmod_dev_create(int fd, uint32_t flags,
       return NULL;
    }
    dev->dma_heap_fd = -1;
+   dev->dma_heap_fallback_fd = -1;
    struct util_sync_provider *sync = kbase_sync_provider_create();
    if (!sync) {
       int error = errno;
@@ -523,6 +534,8 @@ kbase_kmod_dev_destroy(struct pan_kmod_dev *base)
    simple_mtx_destroy(&dev->bo_cache.lock);
    if (dev->dma_heap_fd >= 0)
       close(dev->dma_heap_fd);
+   if (dev->dma_heap_fallback_fd >= 0 && dev->dma_heap_fallback_fd != dev->dma_heap_fd)
+      close(dev->dma_heap_fallback_fd);
    munmap(dev->tracking_page, KBASE_PAGE_SIZE);
    pan_kmod_dev_cleanup(base);
    simple_mtx_destroy(&dev->jit_lock);
@@ -594,16 +607,35 @@ kbase_kmod_bo_alloc_dmabuf(struct pan_kmod_dev *base, uint64_t size,
       .fd_flags = O_RDWR | O_CLOEXEC,
    };
 
+   bool fallback = false;
    if (ioctl(dev->dma_heap_fd, DMA_HEAP_IOCTL_ALLOC, &alloc)) {
-      fprintf(stderr, "kbase: DMA_HEAP_IOCTL_ALLOC(%llu) failed: %s\n",
-              (unsigned long long)size, strerror(errno));
-      return NULL;
+      const int primary_errno = errno;
+
+      /* CMA is fragmented or exhausted -> retry on the non-contiguous system
+       * heap instead of handing VK_ERROR_OUT_OF_DEVICE_MEMORY to the client
+       * (GTK4 clients abort when a resize cannot create a swapchain). */
+      if (dev->dma_heap_fallback_fd < 0)
+         dev->dma_heap_fallback_fd =
+            open("/dev/dma_heap/system", O_RDONLY | O_CLOEXEC);
+      if (dev->dma_heap_fallback_fd >= 0 &&
+          dev->dma_heap_fallback_fd != dev->dma_heap_fd &&
+          ioctl(dev->dma_heap_fallback_fd, DMA_HEAP_IOCTL_ALLOC, &alloc) == 0) {
+         fallback = true;
+         if (dev->dma_heap_fallback_count++ < 8)
+            fprintf(stderr, "kbase: primary dma-heap alloc of %llu bytes failed "
+                    "(%s); used non-contiguous system heap (no scanout)\n",
+                    (unsigned long long)size, strerror(primary_errno));
+      } else {
+         fprintf(stderr, "kbase: DMA_HEAP_IOCTL_ALLOC(%llu) failed: %s\n",
+                 (unsigned long long)size, strerror(primary_errno));
+         return NULL;
+      }
    }
 
    struct pan_kmod_bo *bo = kbase_kmod_bo_import(base, alloc.fd);
    close(alloc.fd);
    if (bo) {
-      if (dev->dma_heap_uncached)
+      if (dev->dma_heap_uncached && !fallback)
          bo->flags &= ~PAN_KMOD_BO_FLAG_WB_MMAP;
       else
          bo->flags |= flags & PAN_KMOD_BO_FLAG_WB_MMAP;
